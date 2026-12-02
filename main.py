@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Melody in Frame - Show Your SYMPHONY Prelude Notes.
+"""Melody in Frame - Show Your SYMPHONY Prelude Notes (v2).
 
 Renders Apip's personal 8-note SYMPHONY Prelude melody as a clean
-notation-staff card: staff, notes placed by pitch, horizontal spacing
-proportional to rhythm, Melody No. 358 large in the header, note names
-under each note, one line of text to the judge.
+notation-staff card: large staff, notes placed by pitch with even
+spacing, Melody No. 358 large in the header, note names and beat
+values under each note, the note sequence spelled out in the footer,
+one line of text to the judge.
 
 Pure Python stdlib (zlib + struct). No network, no files read, no
 external fonts: text is drawn from an embedded 5x7 bitmap font and
-every shape is drawn procedurally. Deterministic output.
+every shape is drawn procedurally. The card is rendered at 2x and
+box-downsampled, so edges are smooth. Deterministic output.
 
 Writes $MAKEFUN_OUTPUT_DIR/entry.png (default /output/entry.png),
 1024x1024, well under the 1 MiB gate.
@@ -19,6 +21,7 @@ import struct
 import zlib
 
 W, H = 1024, 1024
+S = 2  # supersampling factor
 
 # --- palette ---------------------------------------------------------------
 PAPER = (253, 251, 243)   # warm off-white, high contrast, no glare
@@ -90,11 +93,33 @@ FONT = {
 }
 
 
-# --- canvas -----------------------------------------------------------------
+def catmull_rom(pts, subdiv=10):
+    """Smooth a polyline through its control points."""
+    if len(pts) < 3:
+        return pts
+    ext = [pts[0]] + list(pts) + [pts[-1]]
+    out = []
+    for i in range(len(ext) - 3):
+        p0, p1, p2, p3 = ext[i], ext[i + 1], ext[i + 2], ext[i + 3]
+        for j in range(subdiv):
+            t = j / subdiv
+            t2, t3 = t * t, t * t * t
+            x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t
+                       + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+                       + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3)
+            y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t
+                       + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+                       + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+            out.append((round(x), round(y)))
+    out.append(pts[-1])
+    return out
+
+
+# --- canvas (drawn at S x output size, downsampled on write) -----------------
 class Canvas:
     def __init__(self, w, h, bg):
-        self.w, self.h = w, h
-        self.px = bytearray(bg * (w * h))
+        self.w, self.h = w * S, h * S
+        self.px = bytearray(bg * (self.w * self.h))
 
     def set(self, x, y, c):
         if 0 <= x < self.w and 0 <= y < self.h:
@@ -102,16 +127,21 @@ class Canvas:
             self.px[i:i + 3] = bytes(c)
 
     def rect(self, x0, y0, x1, y1, c):
+        x0, y0, x1, y1 = x0 * S, y0 * S, x1 * S, y1 * S
         for y in range(max(0, y0), min(self.h, y1)):
             i = (y * self.w + max(0, x0)) * 3
-            for x in range(max(0, x0), min(self.w, x1)):
+            for _x in range(max(0, x0), min(self.w, x1)):
                 self.px[i:i + 3] = bytes(c)
                 i += 3
 
     def hline(self, x0, x1, y, c, t=1):
         self.rect(x0, y - t // 2, x1, y - t // 2 + t, c)
 
+    def vline(self, x, y0, y1, c, t=1):
+        self.rect(x - t // 2, y0, x - t // 2 + t, y1, c)
+
     def disc(self, cx, cy, r, c):
+        cx, cy, r = cx * S, cy * S, r * S
         for y in range(cy - r, cy + r + 1):
             dx = int((r * r - (y - cy) ** 2) ** 0.5) if abs(y - cy) <= r else -1
             if dx < 0:
@@ -120,6 +150,7 @@ class Canvas:
                 self.set(x, y, c)
 
     def ellipse(self, cx, cy, rx, ry, c):
+        cx, cy, rx, ry = cx * S, cy * S, rx * S, ry * S
         for y in range(cy - ry, cy + ry + 1):
             t = 1.0 - ((y - cy) / ry) ** 2
             if t < 0:
@@ -132,10 +163,11 @@ class Canvas:
         """Outline ellipse: filled outer, paper inner."""
         self.ellipse(cx, cy, rx, ry, c)
         self.ellipse(cx, cy, max(1, rx - t), max(1, ry - t), PAPER)
+
     def thick_line(self, x0, y0, x1, y1, c, t):
         """Line as a chain of discs (round caps and joints)."""
         steps = max(abs(x1 - x0), abs(y1 - y0), 1) * 2
-        r = t // 2
+        r = max(1, t // 2)
         for i in range(steps + 1):
             x = round(x0 + (x1 - x0) * i / steps)
             y = round(y0 + (y1 - y0) * i / steps)
@@ -145,19 +177,28 @@ class Canvas:
         for a, b in zip(pts, pts[1:]):
             self.thick_line(a[0], a[1], b[0], b[1], c, t)
 
+    def curve(self, pts, c, t):
+        self.polyline(catmull_rom(pts), c, t)
+
     def text(self, s, x, y, scale, c, tracking=1):
-        """Draw string with top-left at (x, y). Returns width drawn."""
-        cx = x
+        """Draw string with top-left at (x, y) in output space."""
+        sc = scale * S
+        cx = x * S
+        yy = y * S
         for ch in s:
             glyph = FONT.get(ch, FONT[" "])
             for row_i, row in enumerate(glyph):
                 for col_i, bit in enumerate(row):
                     if bit == "#":
-                        self.rect(cx + col_i * scale, y + row_i * scale,
-                                  cx + (col_i + 1) * scale,
-                                  y + (row_i + 1) * scale, c)
-            cx += (5 + tracking) * scale
-        return cx - x - tracking * scale
+                        x0 = cx + col_i * sc
+                        y0 = yy + row_i * sc
+                        for yy2 in range(y0, y0 + sc):
+                            i = (yy2 * self.w + x0) * 3
+                            for _x in range(sc):
+                                self.px[i:i + 3] = bytes(c)
+                                i += 3
+            cx += (5 + tracking) * sc
+        return (cx - x * S) // S - tracking * scale
 
     def text_width(self, s, scale, tracking=1):
         return len(s) * (5 + tracking) * scale - tracking * scale
@@ -167,54 +208,49 @@ class Canvas:
         self.text(s, cx - w // 2, y, scale, c, tracking)
 
 
-# --- treble clef (stylised, drawn from a stroked path) -----------------------
+# --- treble clef (stylised, drawn from smoothed paths) -------------------------
 def draw_clef(cv, cx, g_line_y):
-    """A treble clef: ring around the G line, a near-straight sweep
-    through it, a small hook on top and a loop with a tail below."""
+    """A treble clef: round ring around the G line, a smooth sweep
+    through it, a small loop on top and a loop with a tail below."""
+    g = g_line_y
     # main sweep: gentle S-curve from above the staff to below it
-    pts = [
-        (cx + 2, g_line_y - 148), (cx - 2, g_line_y - 110),
-        (cx + 2, g_line_y - 70), (cx + 2, g_line_y - 30),
-        (cx, g_line_y + 10), (cx - 2, g_line_y + 50),
-        (cx - 6, g_line_y + 82), (cx - 10, g_line_y + 100),
-    ]
-    cv.polyline(pts, INK, 7)
-    # top hook: small curl to the left at the top of the sweep
-    cv.polyline([(cx + 2, g_line_y - 148), (cx - 14, g_line_y - 144),
-                 (cx - 18, g_line_y - 130), (cx - 8, g_line_y - 120)],
-                INK, 6)
+    cv.curve([(cx + 1, g - 158), (cx - 3, g - 108), (cx + 2, g - 58),
+              (cx + 1, g - 6), (cx - 1, g + 46), (cx - 6, g + 94),
+              (cx - 11, g + 128), (cx - 13, g + 148)], INK, 10)
+    # top loop where the sweep curls back on itself
+    cv.ellipse_ring(cx - 3, g - 148, 15, 21, INK, 8)
     # spiral ring around the G line
-    cv.ellipse_ring(cx, g_line_y, 21, 36, INK, 7)
+    cv.ellipse_ring(cx, g, 34, 46, INK, 11)
     # bottom loop + tail flicking up-right
-    cv.ellipse_ring(cx - 4, g_line_y + 98, 13, 17, INK, 6)
-    cv.polyline([(cx + 8, g_line_y + 108), (cx + 18, g_line_y + 96),
-                 (cx + 16, g_line_y + 82)], INK, 6)
+    cv.ellipse_ring(cx - 5, g + 142, 20, 26, INK, 9)
+    cv.curve([(cx + 12, g + 154), (cx + 26, g + 140), (cx + 23, g + 122)],
+             INK, 8)
 
 
-# --- notes --------------------------------------------------------------------
+# --- notes ---------------------------------------------------------------------
 def draw_note(cv, cx, cy, beats, stem_down):
     """Filled notehead + stem; eighth notes (0.5 beat) get a flag."""
-    cv.ellipse(cx, cy, 19, 13, INK)
-    stem_len = 102
+    cv.ellipse(cx, cy, 27, 19, INK)
+    stem_len = 150
     if stem_down:
-        sx = cx - 17
-        cv.rect(sx, cy, sx + 5, cy + stem_len, INK)
+        sx = cx - 31
+        cv.rect(sx, cy, sx + 7, cy + stem_len, INK)
         if beats == 0.5:
-            # flag curving right from the bottom of the stem
-            pts = [(sx + 5, cy + stem_len), (sx + 30, cy + stem_len - 8),
-                   (sx + 38, cy + stem_len - 30), (sx + 30, cy + stem_len - 52)]
-            cv.polyline(pts, INK, 5)
+            cv.curve([(sx + 7, cy + stem_len),
+                      (sx + 34, cy + stem_len - 10),
+                      (sx + 42, cy + stem_len - 36),
+                      (sx + 34, cy + stem_len - 60)], INK, 7)
     else:
-        sx = cx + 14
-        cv.rect(sx, cy - stem_len, sx + 5, cy, INK)
+        sx = cx + 24
+        cv.rect(sx, cy - stem_len, sx + 7, cy, INK)
         if beats == 0.5:
-            # flag curving right from the top of the stem
-            pts = [(sx, cy - stem_len), (sx + 26, cy - stem_len + 8),
-                   (sx + 34, cy - stem_len + 30), (sx + 26, cy - stem_len + 52)]
-            cv.polyline(pts, INK, 5)
+            cv.curve([(sx, cy - stem_len),
+                      (sx + 28, cy - stem_len + 10),
+                      (sx + 36, cy - stem_len + 34),
+                      (sx + 28, cy - stem_len + 56)], INK, 7)
 
 
-# --- PNG encoding (stdlib only) ----------------------------------------------
+# --- PNG encoding (stdlib only, 2x2 box downsample then Paeth) -----------------
 def _paeth(a, b, c):
     p = a + b - c
     pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
@@ -225,12 +261,35 @@ def _paeth(a, b, c):
     return c
 
 
+def downsample(cv):
+    w, h = cv.w // S, cv.h // S
+    out = bytearray(w * h * 3)
+    src = cv.px
+    sw = cv.w
+    for y in range(h):
+        for x in range(w):
+            r = g = b = 0
+            for dy in range(S):
+                base = ((y * S + dy) * sw + x * S) * 3
+                for dx in range(S):
+                    i = base + dx * 3
+                    r += src[i]
+                    g += src[i + 1]
+                    b += src[i + 2]
+            o = (y * w + x) * 3
+            n = S * S
+            out[o] = r // n
+            out[o + 1] = g // n
+            out[o + 2] = b // n
+    return out, w, h
+
+
 def write_png(cv, path):
-    w, h = cv.w, cv.h
+    px, w, h = downsample(cv)
     raw = bytearray()
     prev = bytearray(w * 3)
     for y in range(h):
-        row = cv.px[y * w * 3:(y + 1) * w * 3]
+        row = px[y * w * 3:(y + 1) * w * 3]
         filt = bytearray(w * 3)
         for x in range(w * 3):
             a = row[x - 3] if x >= 3 else 0
@@ -255,7 +314,7 @@ def write_png(cv, path):
     return len(png)
 
 
-# --- composition ---------------------------------------------------------------
+# --- composition ----------------------------------------------------------------
 def main():
     cv = Canvas(W, H, PAPER)
 
@@ -270,51 +329,51 @@ def main():
     cv.rect(W - 40, 38, W - 38, H - 38, GOLD)
 
     # header
-    cv.text_centered("YOUR MELODY", 118, 4, NAVY, tracking=2)
-    cv.rect(W // 2 - 80, 168, W // 2 + 80, 172, GOLD)
-    cv.text_centered("MELODY NO. %d" % MELODY_NO, 190, 9, INK, tracking=1)
-    cv.text_centered("APIP.AI - SYMPHONY PRELUDE", 272, 4, MUTED, tracking=1)
-    cv.hline(140, W - 140, 330, GOLD, 2)
+    cv.text_centered("YOUR MELODY", 106, 4, NAVY, tracking=2)
+    cv.rect(W // 2 - 80, 158, W // 2 + 80, 162, GOLD)
+    cv.text_centered("MELODY NO. %d" % MELODY_NO, 180, 9, INK, tracking=1)
+    cv.text_centered("APIP.AI - SYMPHONY PRELUDE", 264, 4, MUTED, tracking=1)
+    cv.hline(140, W - 140, 320, GOLD, 2)
 
-    # staff: 5 lines, 36 px apart; bottom line E4 = step 0
-    staff_top = 420
-    gap = 36
+    # staff: 5 lines, 54 px apart; bottom line E4 = step 0
+    staff_top = 398
+    gap = 54
     step_px = gap // 2
-    bottom_line = staff_top + 4 * gap  # 564, E4
+    bottom_line = staff_top + 4 * gap  # 614, E4
+    staff_x0, staff_x1 = 84, 940
     for i in range(5):
         y = staff_top + i * gap
-        cv.hline(96, W - 96, y, INK, 3)
+        cv.hline(staff_x0, staff_x1, y, INK, 4)
+    cv.vline(staff_x0 + 2, staff_top, bottom_line, INK, 5)
+    cv.vline(staff_x1 - 12, staff_top, bottom_line, INK, 3)
+    cv.vline(staff_x1 - 2, staff_top, bottom_line, INK, 8)
 
-    draw_clef(cv, 138, bottom_line - 2 * gap)  # G line = 2nd from bottom
+    draw_clef(cv, 150, bottom_line - 2 * gap)  # G line = 2nd from bottom
 
-    # notes: horizontal spacing proportional to rhythm (total 6 beats)
-    x0, x1 = 210, 950
-    unit = (x1 - x0) / 6.0
-    cum = 0.0
+    # notes: even spacing so every notehead, stem and flag stays clear
     note_x = []
-    for name, beats in NOTES:
-        cx = int(round(x0 + (cum + beats / 2.0) * unit))
+    for i, (name, beats) in enumerate(NOTES):
+        cx = 235 + i * 93
         note_x.append(cx)
         cy = bottom_line - STEP[name] * step_px
         if name == "C4":  # ledger line through middle C
-            cv.hline(cx - 30, cx + 30, cy, INK, 3)
+            cv.hline(cx - 44, cx + 44, cy, INK, 4)
         draw_note(cv, cx, cy, beats, stem_down=(STEP[name] >= 4))
-        cum += beats
 
     # note names + beat values under each note
     for (name, beats), cx in zip(NOTES, note_x):
-        w = cv.text_width(name, 3)
-        cv.text(name, cx - w // 2, 640, 3, INK)
+        w = cv.text_width(name, 4)
+        cv.text(name, cx - w // 2, 724, 4, INK)
         beat = "1" if beats == 1.0 else "1/2"
-        w2 = cv.text_width(beat, 2)
-        cv.text(beat, cx - w2 // 2, 676, 2, MUTED)
+        w2 = cv.text_width(beat, 3)
+        cv.text(beat, cx - w2 // 2, 764, 3, MUTED)
 
-    # footer: one line to the judge + rhythm legend
-    cv.hline(140, W - 140, 770, GOLD, 2)
+    # footer: the sequence spelled out, then one line to the judge
+    cv.hline(140, W - 140, 818, GOLD, 2)
+    cv.text_centered("C4 - G4 - D4 - C5 - G4 - E4 - E4 - C5",
+                     844, 4, NAVY, tracking=1)
     cv.text_centered("YOUR MELODY - 8 NOTES, PRELUDE PASS NO. 358",
-                     802, 3, NAVY, tracking=1)
-    cv.text_centered("SPACING SHOWS RHYTHM - WIDE GAP IS 1 BEAT, "
-                     "NARROW GAP IS 1/2 BEAT", 856, 2, MUTED, tracking=1)
+                     904, 3, INK, tracking=1)
 
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
